@@ -14,11 +14,13 @@ public typealias NodeSink = @convention(c) (
 public func ktxCommand(_ pid: Int32, _ command: UnsafePointer<CChar>,
                 _ path: UnsafePointer<CChar>, _ role: UnsafePointer<CChar>,
                 _ title: UnsafePointer<CChar>, _ input: UnsafePointer<UInt8>, _ length: Int,
+                _ cancelled: @escaping @convention(c) () -> Bool,
                 _ emit: NodeSink, _ report: @convention(c) (UnsafePointer<CChar>) -> Void) -> Int32 {
     autoreleasepool {
         guard AXIsProcessTrusted() else { return 3 }
         guard let runningApp = NSRunningApplication(processIdentifier: pid) else { return 4 }
-        let browser = Browser(runningApp: runningApp, app: AXUIElementCreateApplication(pid))
+        let browser = Browser(runningApp: runningApp, app: AXUIElementCreateApplication(pid),
+                              cancelled: cancelled)
         do {
             return try browser.run(String(cString: command), String(cString: path),
                                    String(cString: role), String(cString: title),
@@ -33,6 +35,12 @@ public func ktxCommand(_ pid: Int32, _ command: UnsafePointer<CChar>,
 private struct Browser {
 let runningApp: NSRunningApplication
 let app: AXUIElement
+let cancelled: @convention(c) () -> Bool
+
+// An in-flight OS call may return after the Python caller timed out.
+func checkCancellation() throws {
+    if cancelled() { throw CancellationError() }
+}
 
 func stringValue(_ raw: CFTypeRef?) -> String {
     guard let raw, CFGetTypeID(raw) != AXUIElementGetTypeID(),
@@ -90,6 +98,7 @@ func isChromeFrontmost() -> Bool {
 
 func activate(fast: Bool = false) throws {
     guard let window = firstWindow() else { throw NSError(domain: "Chrome window closed", code: 4) }
+    try checkCancellation()
     _ = runningApp.activate(options: [])
     _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
     let deadline = Date().addingTimeInterval(fast ? 1.5 : 3)
@@ -99,6 +108,7 @@ func activate(fast: Bool = false) throws {
             throw NSError(domain: "Chrome window did not become active", code: 11)
         }
         if Date().timeIntervalSince(lastAttempt) >= 0.2 {
+            try checkCancellation()
             _ = runningApp.activate(options: [])
             // macOS 14+ may ignore activation requests from background processes.
             _ = AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
@@ -115,6 +125,7 @@ func requireFrontmost() throws {
     guard isChromeFrontmost() else {
         throw NSError(domain: "Chrome lost focus before keyboard input", code: 15)
     }
+    try checkCancellation()
 }
 
 func key(_ code: CGKeyCode, command: Bool = false, shift: Bool = false,
@@ -227,6 +238,7 @@ func clickElement(_ target: AXUIElement, fast: Bool = false) throws {
           AXValueGetValue(sizeValue as! AXValue, .cgSize, &size) else {
         throw NSError(domain: "Could not read browser control position", code: 9)
     }
+    try checkCancellation()
     let center = CGPoint(x: position.x + size.width / 2, y: position.y + size.height / 2)
     for type in [CGEventType.mouseMoved, .leftMouseDown, .leftMouseUp] {
         guard let event = CGEvent(mouseEventSource: nil, mouseType: type,
@@ -332,6 +344,7 @@ func refreshWithoutFocus() throws {
     guard let button = refreshButton(in: window, inToolbar: false, depth: 0) else {
         throw NSError(domain: "Chrome refresh button not found", code: 10)
     }
+    try checkCancellation()
     let result = AXUIElementPerformAction(button, kAXPressAction as CFString)
     guard result == .success else {
         throw NSError(domain: "Chrome background refresh failed", code: Int(result.rawValue))
@@ -340,6 +353,7 @@ func refreshWithoutFocus() throws {
 
 func run(_ action: String, _ path: String, _ expectedRole: String, _ expectedTitle: String,
          _ input: UnsafeBufferPointer<UInt8>, _ emit: NodeSink) throws -> Int32 {
+    try checkCancellation()
     switch action {
     case "snapshot":
         for node in try snapshot() {
@@ -364,6 +378,7 @@ func run(_ action: String, _ path: String, _ expectedRole: String, _ expectedTit
         guard let target = element(at: path) else { return 5 }
         guard attribute(target, kAXRoleAttribute) == expectedRole,
               attribute(target, kAXTitleAttribute) == expectedTitle else { return 6 }
+        try checkCancellation()
         let result = AXUIElementPerformAction(target, kAXPressAction as CFString)
         guard result == .success else {
             throw NSError(domain: "Browser control press failed", code: Int(result.rawValue))
