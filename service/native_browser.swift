@@ -18,7 +18,17 @@ guard let runningApp = NSRunningApplication(processIdentifier: processID) else {
     fputs("Chrome process has closed.\n", stderr)
     exit(4)
 }
-let app = AXUIElementCreateApplication(pid_t(processID))
+let browser = Browser(runningApp: runningApp, app: AXUIElementCreateApplication(processID))
+do {
+    exit(try browser.run(arguments))
+} catch {
+    fputs("\(error)\n", stderr)
+    exit(1)
+}
+
+struct Browser {
+let runningApp: NSRunningApplication
+let app: AXUIElement
 
 func stringValue(_ raw: CFTypeRef?) -> String {
     guard let raw, CFGetTypeID(raw) != AXUIElementGetTypeID(),
@@ -324,40 +334,40 @@ func refreshWithoutFocus() throws {
     }
 }
 
-do {
+func run(_ arguments: [String]) throws -> Int32 {
     switch arguments[1] {
     case "snapshot":
         let data = try JSONSerialization.data(withJSONObject: snapshot())
         FileHandle.standardOutput.write(data)
     case "navigate":
-        guard arguments.count > 3 else { exit(2) }
+        guard arguments.count > 3 else { return 2 }
         try navigate(arguments[3])
     case "refresh":
         try refreshWithoutFocus()
     case "click", "click_fast":
-        guard arguments.count > 5, let target = element(at: arguments[3]) else { exit(5) }
+        guard arguments.count > 5, let target = element(at: arguments[3]) else { return 5 }
         let role = attribute(target, kAXRoleAttribute)
         let title = attribute(target, kAXTitleAttribute)
-        guard role == arguments[4], title == arguments[5] else { exit(6) }
+        guard role == arguments[4], title == arguments[5] else { return 6 }
         let fast = arguments[1] == "click_fast"
         try activate(fast: fast)
         try clickElement(target, fast: fast)
     case "press":
         // For controls that are clipped out of sight, so a mouse click at
         // their position misses them. Chrome performs the control's click.
-        guard arguments.count > 5, let target = element(at: arguments[3]) else { exit(5) }
+        guard arguments.count > 5, let target = element(at: arguments[3]) else { return 5 }
         guard attribute(target, kAXRoleAttribute) == arguments[4],
-              attribute(target, kAXTitleAttribute) == arguments[5] else { exit(6) }
+              attribute(target, kAXTitleAttribute) == arguments[5] else { return 6 }
         let result = AXUIElementPerformAction(target, kAXPressAction as CFString)
         guard result == .success else {
             throw NSError(domain: "Browser control press failed", code: Int(result.rawValue))
         }
     case "type", "type_paste":
-        guard arguments.count > 5, let target = element(at: arguments[3]) else { exit(5) }
+        guard arguments.count > 5, let target = element(at: arguments[3]) else { return 5 }
         let role = attribute(target, kAXRoleAttribute)
         let title = attribute(target, kAXTitleAttribute)
         guard role == arguments[4], title == arguments[5],
-              role == "AXTextField" || role == "AXSecureTextField" else { exit(6) }
+              role == "AXTextField" || role == "AXSecureTextField" else { return 6 }
         try activate()
         try clickElement(target)
         if !isFocused(target) {
@@ -369,7 +379,7 @@ do {
         }
         try key(0, command: true) // Command-A in the focused field
         let input = FileHandle.standardInput.readDataToEndOfFile()
-        guard let text = String(data: input, encoding: .utf8) else { exit(7) }
+        guard let text = String(data: input, encoding: .utf8) else { return 7 }
         if arguments[1] == "type_paste" {
             try pasteText(text)
             var valueRef: CFTypeRef?
@@ -381,9 +391,8 @@ do {
             try typeText(text)
         }
     case "close": runningApp.terminate()
-    default: exit(2)
+    default: return 2
     }
-} catch {
-    fputs("\(error)\n", stderr)
-    exit(1)
+    return 0
+}
 }
