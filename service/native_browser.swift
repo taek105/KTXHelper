@@ -235,7 +235,7 @@ let snapshotAttributes = [
     kAXEnabledAttribute, kAXValueAttribute, kAXChildrenAttribute,
 ] as CFArray
 
-func snapshot() throws {
+func snapshot() throws -> [[String: Any]] {
     guard let window = firstWindow() else { throw NSError(domain: "Chrome window closed", code: 4) }
     restoreIfMinimized(window)
     var nodes: [[String: Any]] = []
@@ -257,8 +257,7 @@ func snapshot() throws {
         }
     }
     walk(window, "root", 0)
-    let data = try JSONSerialization.data(withJSONObject: nodes)
-    FileHandle.standardOutput.write(data)
+    return nodes
 }
 
 func navigate(_ destination: String) throws {
@@ -327,7 +326,9 @@ func refreshWithoutFocus() throws {
 
 do {
     switch arguments[1] {
-    case "snapshot": try snapshot()
+    case "snapshot":
+        let data = try JSONSerialization.data(withJSONObject: snapshot())
+        FileHandle.standardOutput.write(data)
     case "navigate":
         guard arguments.count > 3 else { exit(2) }
         try navigate(arguments[3])
