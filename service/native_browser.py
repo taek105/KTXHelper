@@ -2,7 +2,6 @@
 
 import fcntl
 import hashlib
-import json
 import os
 import platform
 import re
@@ -11,8 +10,10 @@ import subprocess
 import tempfile
 import threading
 import time
+from functools import cache
 from pathlib import Path
 
+from service.native_bridge import NativeBridge
 from service.exceptions import (
     BrowserControlError,
     BrowserSetupError,
@@ -32,11 +33,12 @@ class StaleBrowserControlError(BrowserControlError):
     """A control moved or changed between the accessibility snapshot and action."""
 
 
-def _bridge_command():
+@cache
+def _load_bridge():
     if platform.system() != "Darwin":
         raise BrowserSetupError("일반 Chrome 입력 방식은 macOS에서만 사용할 수 있습니다.")
     try:
-        return [str(_build_bridge())]
+        return NativeBridge(_build_bridge())
     except (OSError, subprocess.SubprocessError) as exc:
         lines = []
         if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
@@ -58,22 +60,22 @@ def _build_bridge():
     digest = hashlib.sha256(
         BRIDGE.read_bytes() + sdk.encode() + target.encode()
     ).hexdigest()[:16]
-    executable = cache / f"native-browser-{digest}"
-    if not executable.exists():
+    library = cache / f"native-browser-{digest}.dylib"
+    if not library.exists():
         with (cache / "build.lock").open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            if not executable.exists():
+            if not library.exists():
                 temporary = cache / f"native-browser-{digest}-{os.getpid()}.tmp"
                 try:
                     subprocess.run(
-                        ["swiftc", "-sdk", sdk, "-module-cache-path", str(cache),
+                        ["swiftc", "-emit-library", "-sdk", sdk, "-module-cache-path", str(cache),
                          "-target", target, str(BRIDGE), "-o", str(temporary)],
                         capture_output=True, text=True, check=True, timeout=60,
                     )
-                    os.replace(temporary, executable)
+                    os.replace(temporary, library)
                 finally:
                     temporary.unlink(missing_ok=True)
-    return executable
+    return library
 
 
 class NativeChrome:
@@ -81,7 +83,7 @@ class NativeChrome:
         if not CHROME.exists():
             raise BrowserSetupError("Google Chrome을 /Applications에 설치해주세요.")
         # A first build takes several seconds. Finish it before the window wait starts.
-        _bridge_command()
+        self.bridge = _load_bridge()
         # Keep the profile while the payment window remains open after booking.
         self.profile = tempfile.mkdtemp(prefix="ktxhelper-chrome-")
         self.process = subprocess.Popen(
@@ -125,31 +127,27 @@ class NativeChrome:
     def _call(self, action, *arguments, input_text=None):
         if self.process.poll() is not None:
             raise BrowserWindowClosedError("Chrome 창이 닫혔습니다.")
-        command = [*_bridge_command(), action, str(self.pid), *map(str, arguments)]
         try:
-            result = subprocess.run(
-                command, capture_output=True, text=True, input=input_text, timeout=30
-            )
-        except subprocess.TimeoutExpired as exc:
+            status, message, nodes = self.bridge(self.pid, action, *arguments, input_text=input_text)
+        except TimeoutError as exc:
             raise BrowserControlError(f"Chrome 조작이 30초 안에 끝나지 않았습니다: {action}") from exc
-        if result.returncode:
-            message = result.stderr.strip()
-            if result.returncode == 4 or "Chrome window closed" in message:
+        if status:
+            if status == 4 or "Chrome window closed" in message:
                 raise BrowserWindowClosedError("Chrome 창이 닫혔습니다.")
-            if result.returncode == 3:
+            if status == 3:
                 raise BrowserSetupError(
                     "macOS 시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용에서 "
                     "이 앱의 제어 권한을 켜주세요."
                 )
-            if result.returncode in (5, 6):
+            if status in (5, 6):
                 raise StaleBrowserControlError("브라우저 입력칸이 다시 그려졌습니다.")
             if action == "refresh" and "Chrome refresh button not found" in message:
                 raise RefreshButtonNotFoundError("Chrome 새로고침 버튼을 찾지 못했습니다.")
             raise BrowserControlError(f"Chrome 조작 실패: {message or action}")
-        return result.stdout
+        return nodes
 
     def snapshot(self):
-        return json.loads(self._call("snapshot"))
+        return self._call("snapshot")
 
     def navigate(self, url):
         self._call("navigate", url)
