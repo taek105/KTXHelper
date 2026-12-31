@@ -5,28 +5,32 @@ import Foundation
 
 // A small macOS accessibility bridge. It never connects to Chrome's debugging interface; 
 //actions are macOS mouse/keyboard events or accessibility presses.
-let arguments = CommandLine.arguments
-guard arguments.count >= 3, let processID = Int32(arguments[2]) else {
-    fputs("usage: native_browser <snapshot|navigate|refresh|click|press|type|close> <pid> [argument]\n", stderr)
-    exit(2)
-}
-guard AXIsProcessTrusted() else {
-    fputs("macOS Accessibility permission is required for this application.\n", stderr)
-    exit(3)
-}
-guard let runningApp = NSRunningApplication(processIdentifier: processID) else {
-    fputs("Chrome process has closed.\n", stderr)
-    exit(4)
-}
-let browser = Browser(runningApp: runningApp, app: AXUIElementCreateApplication(processID))
-do {
-    exit(try browser.run(arguments))
-} catch {
-    fputs("\(error)\n", stderr)
-    exit(1)
+public typealias NodeSink = @convention(c) (
+    UnsafePointer<CChar>, UnsafePointer<CChar>, UnsafePointer<CChar>,
+    UnsafePointer<CChar>, UnsafePointer<CChar>, UnsafePointer<CChar>
+) -> Bool
+
+@_cdecl("ktx_command")
+public func ktxCommand(_ pid: Int32, _ command: UnsafePointer<CChar>,
+                _ path: UnsafePointer<CChar>, _ role: UnsafePointer<CChar>,
+                _ title: UnsafePointer<CChar>, _ input: UnsafePointer<UInt8>, _ length: Int,
+                _ emit: NodeSink, _ report: @convention(c) (UnsafePointer<CChar>) -> Void) -> Int32 {
+    autoreleasepool {
+        guard AXIsProcessTrusted() else { return 3 }
+        guard let runningApp = NSRunningApplication(processIdentifier: pid) else { return 4 }
+        let browser = Browser(runningApp: runningApp, app: AXUIElementCreateApplication(pid))
+        do {
+            return try browser.run(String(cString: command), String(cString: path),
+                                   String(cString: role), String(cString: title),
+                                   UnsafeBufferPointer(start: input, count: length), emit)
+        } catch {
+            report(String(describing: error))
+            return 1
+        }
+    }
 }
 
-struct Browser {
+private struct Browser {
 let runningApp: NSRunningApplication
 let app: AXUIElement
 
@@ -245,10 +249,10 @@ let snapshotAttributes = [
     kAXEnabledAttribute, kAXValueAttribute, kAXChildrenAttribute,
 ] as CFArray
 
-func snapshot() throws -> [[String: Any]] {
+func snapshot() throws -> [[String: String]] {
     guard let window = firstWindow() else { throw NSError(domain: "Chrome window closed", code: 4) }
     restoreIfMinimized(window)
-    var nodes: [[String: Any]] = []
+    var nodes: [[String: String]] = []
     func walk(_ element: AXUIElement, _ path: String, _ depth: Int) {
         guard depth < 40, nodes.count < 4000 else { return }
         var raw: CFArray?
@@ -334,39 +338,41 @@ func refreshWithoutFocus() throws {
     }
 }
 
-func run(_ arguments: [String]) throws -> Int32 {
-    switch arguments[1] {
+func run(_ action: String, _ path: String, _ expectedRole: String, _ expectedTitle: String,
+         _ input: UnsafeBufferPointer<UInt8>, _ emit: NodeSink) throws -> Int32 {
+    switch action {
     case "snapshot":
-        let data = try JSONSerialization.data(withJSONObject: snapshot())
-        FileHandle.standardOutput.write(data)
+        for node in try snapshot() {
+            guard emit(node["path"]!, node["role"]!, node["title"]!,
+                       node["description"]!, node["value"]!, node["enabled"]!) else { return 8 }
+        }
     case "navigate":
-        guard arguments.count > 3 else { return 2 }
-        try navigate(arguments[3])
+        try navigate(path)
     case "refresh":
         try refreshWithoutFocus()
     case "click", "click_fast":
-        guard arguments.count > 5, let target = element(at: arguments[3]) else { return 5 }
+        guard let target = element(at: path) else { return 5 }
         let role = attribute(target, kAXRoleAttribute)
         let title = attribute(target, kAXTitleAttribute)
-        guard role == arguments[4], title == arguments[5] else { return 6 }
-        let fast = arguments[1] == "click_fast"
+        guard role == expectedRole, title == expectedTitle else { return 6 }
+        let fast = action == "click_fast"
         try activate(fast: fast)
         try clickElement(target, fast: fast)
     case "press":
         // For controls that are clipped out of sight, so a mouse click at
         // their position misses them. Chrome performs the control's click.
-        guard arguments.count > 5, let target = element(at: arguments[3]) else { return 5 }
-        guard attribute(target, kAXRoleAttribute) == arguments[4],
-              attribute(target, kAXTitleAttribute) == arguments[5] else { return 6 }
+        guard let target = element(at: path) else { return 5 }
+        guard attribute(target, kAXRoleAttribute) == expectedRole,
+              attribute(target, kAXTitleAttribute) == expectedTitle else { return 6 }
         let result = AXUIElementPerformAction(target, kAXPressAction as CFString)
         guard result == .success else {
             throw NSError(domain: "Browser control press failed", code: Int(result.rawValue))
         }
     case "type", "type_paste":
-        guard arguments.count > 5, let target = element(at: arguments[3]) else { return 5 }
+        guard let target = element(at: path) else { return 5 }
         let role = attribute(target, kAXRoleAttribute)
         let title = attribute(target, kAXTitleAttribute)
-        guard role == arguments[4], title == arguments[5],
+        guard role == expectedRole, title == expectedTitle,
               role == "AXTextField" || role == "AXSecureTextField" else { return 6 }
         try activate()
         try clickElement(target)
@@ -378,9 +384,8 @@ func run(_ arguments: [String]) throws -> Int32 {
             throw NSError(domain: "Browser input field did not receive focus", code: 12)
         }
         try key(0, command: true) // Command-A in the focused field
-        let input = FileHandle.standardInput.readDataToEndOfFile()
-        guard let text = String(data: input, encoding: .utf8) else { return 7 }
-        if arguments[1] == "type_paste" {
+        guard let text = String(bytes: input, encoding: .utf8) else { return 7 }
+        if action == "type_paste" {
             try pasteText(text)
             var valueRef: CFTypeRef?
             guard AXUIElementCopyAttributeValue(target, kAXValueAttribute as CFString, &valueRef) == .success,

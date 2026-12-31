@@ -16,7 +16,7 @@ from service.ktx_native import KTX, MAX_BOOKING_FAILURES, _notice
 from service.native_browser import (
     NativeChrome,
     StaleBrowserControlError,
-    _bridge_command,
+    _load_bridge,
     logged_in,
     page_state,
     schedule_rows,
@@ -442,23 +442,19 @@ class KtxNativeTest(unittest.TestCase):
         self.assertIn("121", str(raised.exception))
         check.assert_not_called()
 
-    @patch("service.native_browser._bridge_command", return_value=["bridge"])
-    @patch("service.native_browser.subprocess.run")
-    def test_bridge_failures_have_specific_errors(self, run, _bridge_command):
+    def test_bridge_failures_have_specific_errors(self):
         browser = NativeChrome.__new__(NativeChrome)
         browser.pid = 1
         browser.process = MagicMock()
         browser.process.poll.return_value = None
-        run.return_value = MagicMock(returncode=3, stdout="", stderr="permission")
+        browser.bridge = MagicMock(return_value=(3, "permission", []))
         with self.assertRaises(BrowserSetupError):
             browser.snapshot()
-        run.return_value = MagicMock(
-            returncode=1, stdout="", stderr="Chrome lost focus before keyboard input Code=15",
-        )
+        browser.bridge.return_value = (1, "Chrome lost focus before keyboard input Code=15", [])
         with self.assertRaises(BrowserControlError):
             browser.click({"path": "root", "role": "AXButton", "title": "예매"}, fast=True)
-        run.side_effect = subprocess.TimeoutExpired("bridge", 30)
-        with self.assertRaises(BrowserControlError):
+        browser.bridge.side_effect = TimeoutError
+        with self.assertRaisesRegex(BrowserControlError, "30초"):
             browser.snapshot()
 
     @patch("service.native_browser._build_bridge")
@@ -467,7 +463,7 @@ class KtxNativeTest(unittest.TestCase):
             1, ["xcrun"], stderr="xcrun: error: invalid active developer path\n",
         )
         with self.assertRaises(BrowserSetupError) as raised:
-            _bridge_command()
+            _load_bridge.__wrapped__()
         self.assertIn("invalid active developer path", str(raised.exception))
 
 
